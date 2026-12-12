@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - v2-cosign-kyverno   # temporary: remove after merge into main
 
 # SUPPLY CHAIN SECURITY: Restrict all pipeline permissions (CKV2_GHA_1)
 permissions:
@@ -100,12 +101,55 @@ jobs:
           path: sbom.json
           retention-days: 30
 
+  snyk-sca:
+    name: Snyk SCA (npm dependencies)
+    runs-on: self-hosted
+    # Scans: Juice Shop package-lock.json against the Snyk vulnerability DB
+    # Mode: audit (Juice Shop is intentionally vulnerable) - report is archived
+    # Requires: repository secret SNYK_TOKEN (free Snyk account)
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Clone Juice Shop source if not present
+        run: |
+          if [ ! -d ~/juice-shop-src ]; then
+            git clone --depth 1 https://github.com/juice-shop/juice-shop ~/juice-shop-src
+          else
+            cd ~/juice-shop-src && git pull || true
+          fi
+
+      - name: Install production dependencies (no scripts)
+        run: cd ~/juice-shop-src && npm ci --omit=dev --ignore-scripts
+
+      - name: Run Snyk test
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: |
+          cd ~/juice-shop-src
+          snyk test --severity-threshold=high \
+            --json-file-output=$GITHUB_WORKSPACE/snyk-report.json || true
+          python3 -c "
+          import json
+          d = json.load(open('$GITHUB_WORKSPACE/snyk-report.json'))
+          v = d.get('vulnerabilities', [])
+          print(f'  Snyk HIGH/CRITICAL findings: {len(v)}')
+          "
+
+      - name: Upload Snyk Report
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        if: always()
+        with:
+          name: snyk-sca-report
+          path: snyk-report.json
+          retention-days: 30
+
   # ============================================================
   # MAIN SECURITY CHAIN — sequential, gate-driven
   # ============================================================
 
   security-scan:
-    name: Stage 1 · Checkov SAST
+    name: Stage 1 · Checkov IaC Scan (blocking)
     runs-on: self-hosted
     # Scans: main.tf + k8s/juice-shop.yaml + .github/workflows/main.yml
     # Detects: IaC misconfigurations — OWASP A05
@@ -114,17 +158,17 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
 
-      - name: Run Checkov IaC and K8s scan
+      - name: Checkov report (JSON artifact, never fails)
         run: |
-          checkov -d . \
-            --output json \
-            --output-file-path . || true
-          if ls results_*.json 1>/dev/null 2>&1; then
-            cp results_*.json checkov-report.json
-          elif [ ! -f checkov-report.json ]; then
-            checkov -d . --output json > checkov-report.json || true
-          fi
-          echo "Checkov scan complete"
+          mkdir -p checkov-out
+          checkov -d . --skip-path checkov-out --output json \
+            --output-file-path checkov-out --soft-fail
+          cp checkov-out/results_json.json checkov-report.json
+
+      - name: Checkov GATE (blocking, fail-closed)
+        # Exit code != 0 as soon as one check FAILS. Accepted risks are
+        # documented inline (checkov:skip in main.tf, checkov.io/skip in the manifest).
+        run: checkov -d . --skip-path checkov-out --quiet --compact
 
       - name: Upload Checkov Report
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
@@ -271,51 +315,53 @@ jobs:
     runs-on: self-hosted
     needs: infrastructure-deploy
     steps:
-      - name: Force Fresh Pod (Memory Mitigation)
+      - name: Force Clean Juice Shop Rollout
         run: |
-          echo "=== Killing stale/crashed Juice Shop pod ==="
-          kubectl delete pod -n juice-shop -l app=juice-shop --force --grace-period=0 || true
+          echo "=== Restarting Juice Shop deployment ==="
           pkill -f "port-forward.*3000" || true
-          echo "Waiting 15s for new pod to be scheduled..."
-          sleep 15
-          kubectl get pods -n juice-shop
-
-      - name: Wait for Juice Shop to be Truly Ready
-        run: |
-          echo "=== Waiting for pod to reach Running + Ready ==="
+          kubectl rollout restart deployment/juice-shop-deployment -n juice-shop
+          echo "=== Waiting for rollout (up to 3 min) ==="
           kubectl rollout status deployment/juice-shop-deployment \
-            -n juice-shop --timeout=180s || true
-          echo "=== Polling HTTP health until app responds ==="
-          kubectl port-forward svc/juice-shop-service 3001:3000 \
-            -n juice-shop --address 127.0.0.1 &
-          PF_HEALTH_PID=$!
-          sleep 8
-          for i in $(seq 1 24); do
-            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
-              --max-time 4 http://127.0.0.1:3001 2>/dev/null || echo "000")
-            if [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "302" ]; then
-              echo "✅ Juice Shop is responding (HTTP $HTTP_CODE) after attempt $i"
-              kill $PF_HEALTH_PID 2>/dev/null || true
-              break
-            fi
-            echo "⏳ Attempt $i/24 — HTTP $HTTP_CODE — waiting 10s..."
-            sleep 10
-          done
-          kill $PF_HEALTH_PID 2>/dev/null || true
-          sleep 3
-          kubectl get pods -n juice-shop
+            -n juice-shop --timeout=180s
+
+      - name: Verify Pod is Running and Ready
+        run: |
+          STATUS=$(kubectl get pods -n juice-shop -l app=juice-shop \
+            -o jsonpath='{.items[0].status.phase}')
+          READY=$(kubectl get pods -n juice-shop -l app=juice-shop \
+            -o jsonpath='{.items[0].status.containerStatuses[0].ready}')
+          echo "Phase: $STATUS | Ready: $READY"
+          if [ "$STATUS" != "Running" ] || [ "$READY" != "true" ]; then
+            echo "❌ Pod unhealthy. Logs:"
+            kubectl logs -n juice-shop -l app=juice-shop --tail=30
+            kubectl describe pod -n juice-shop -l app=juice-shop
+            exit 1
+          fi
+          echo "✅ Pod is Running and Ready"
 
       - name: Start Port-Forward for ZAP
         run: |
           pkill -f "port-forward.*3000" || true
-          sleep 3
-          kubectl port-forward svc/juice-shop-service 3000:3000 \
-            -n juice-shop --address 0.0.0.0 &
+          sleep 2
+          nohup kubectl port-forward svc/juice-shop-service 3000:3000 \
+            -n juice-shop --address 0.0.0.0 > pf.log 2>&1 &
           echo "Port-forward PID: $!"
-          sleep 15
-          curl -s --max-time 5 -o /dev/null -w "Port-forward health: HTTP %{http_code}\n" \
-            http://localhost:3000 || echo "❌ Still not responding — check pod status"
+
+          for i in {1..15}; do
+            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+              http://localhost:3000 || echo "000")
+            echo "Attempt $i/15 — HTTP $HTTP_CODE"
+            if [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "304" ]; then
+              echo "✅ Port-forward confirmed live"
+              exit 0
+            fi
+            sleep 4
+          done
+
+          echo "❌ Port-forward failed. Logs:"
+          cat pf.log
           kubectl get pods -n juice-shop
+          exit 1
 
       - name: Run ZAP Baseline Scan
         run: |
@@ -345,7 +391,7 @@ jobs:
           fi
 
       - name: Upload ZAP Report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
         if: always()
         with:
           name: zap-dast-report
@@ -363,6 +409,7 @@ jobs:
     needs:
       - semgrep
       - syft-sbom
+      - snyk-sca
       - security-scan
       - container-security
       - app-deploy

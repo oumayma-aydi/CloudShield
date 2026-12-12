@@ -1,0 +1,8 @@
+zap-output/
+zap-report.html
+zap.yaml
+k8s/juice-shop-light.yaml
+checkov-out/
+pf.log
+snyk-report.json
+semgrep-report.json
