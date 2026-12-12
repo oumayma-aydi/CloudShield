@@ -128,13 +128,15 @@ jobs:
         run: |
           cd ~/juice-shop-src
           snyk test --severity-threshold=high \
-            --json-file-output=$GITHUB_WORKSPACE/snyk-report.json || true
-          python3 -c "
-          import json
-          d = json.load(open('$GITHUB_WORKSPACE/snyk-report.json'))
-          v = d.get('vulnerabilities', [])
-          print(f'  Snyk HIGH/CRITICAL findings: {len(v)}')
-          "
+            --json-file-output=$GITHUB_WORKSPACE/snyk-report.json || SNYK_RC=$?
+          echo "snyk exit code: ${SNYK_RC:-0}"
+          # exit 1 = vulnerabilities found (expected: audit mode)
+          # exit >= 2 = real failure (auth, network, config) -> fail the job
+          if [ "${SNYK_RC:-0}" -ge 2 ]; then
+            echo "Snyk could not run (check SNYK_TOKEN secret)"
+            exit 1
+          fi
+          python3 -c "import json,os; d=json.load(open(os.environ['GITHUB_WORKSPACE']+'/snyk-report.json')); print('  Snyk HIGH/CRITICAL findings:', len(d.get('vulnerabilities',[])))"
 
       - name: Upload Snyk Report
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
