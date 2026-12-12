@@ -370,7 +370,8 @@ jobs:
         run: |
           mkdir -p zap-output && chmod 777 zap-output
           echo "=== Starting ZAP scan (--network host → localhost:3000) ==="
-          docker run --user root --rm \
+          docker rm -f zap-scan 2>/dev/null || true
+          docker run --name zap-scan --user root --rm \
             --network host \
             -v $(pwd)/zap-output:/zap/wrk/:rw \
             ghcr.io/zaproxy/zaproxy:stable \
@@ -401,6 +402,12 @@ jobs:
           name: zap-dast-report
           path: zap-output/
           retention-days: 30 
+
+      - name: Cleanup ZAP and port-forward
+        if: always()
+        run: |
+          docker rm -f zap-scan 2>/dev/null || true
+          pkill -f "port-forward.*3000" || true
 
   # ============================================================
   # FINAL JOB — consolidate every report into one bundle
