@@ -189,9 +189,16 @@ jobs:
     # SECURITY GATE 1 — only runs if Checkov passes
     # Scans: juice-shop:latest OS packages and app libraries
     # Detects: CVEs in base image layers — different attack surface from source code
+    outputs:
+      upstream_digest: ${{ steps.pull.outputs.digest }}
     steps:
       - name: Pull Juice Shop Image
-        run: docker pull bkimminich/juice-shop:latest
+        id: pull
+        run: |
+          docker pull bkimminich/juice-shop:latest
+          DIGEST=$(docker inspect --format '{{index .RepoDigests 0}}' bkimminich/juice-shop:latest)
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "Scanned upstream digest: $DIGEST"
 
       - name: Run Trivy vulnerability scanner
         run: |
@@ -222,10 +229,70 @@ jobs:
 
   # ------------------------------------------------------------
 
+  sign-image:
+    name: Stage 2b · Push to GHCR + Cosign keyless signature
+    runs-on: self-hosted
+    needs: container-security
+    # v2 CONTROL: the image that runs in the cluster is the image that was scanned.
+    # Pushes the scanned digest to GHCR, signs it keylessly (GitHub OIDC -> Fulcio,
+    # logged in Rekor) and verifies the signature against THIS workflow identity.
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    outputs:
+      image_ref: ${{ steps.push.outputs.image_ref }}
+    steps:
+      - name: Login to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+
+      - name: Push scanned image to GHCR
+        id: push
+        env:
+          UPSTREAM: ${{ needs.container-security.outputs.upstream_digest }}
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/juice-shop"
+          TAG="${GITHUB_SHA::12}"
+          docker pull "$UPSTREAM"
+          docker tag "$UPSTREAM" "$IMAGE:$TAG"
+          docker push "$IMAGE:$TAG"
+          REF=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE:$TAG" | grep "^$IMAGE@" | head -1)
+          if [ -z "$REF" ]; then echo "No GHCR digest found"; exit 1; fi
+          echo "image_ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "Signed reference will be: $REF"
+
+      - name: Cosign keyless sign
+        env:
+          IMAGE_REF: ${{ steps.push.outputs.image_ref }}
+        run: cosign sign --yes "$IMAGE_REF"
+
+      - name: Cosign verify (identity of this workflow)
+        env:
+          IMAGE_REF: ${{ steps.push.outputs.image_ref }}
+        run: |
+          cosign verify "$IMAGE_REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity-regexp "^https://github.com/${GITHUB_REPOSITORY}/\.github/workflows/main\.yml@refs/heads/.+$" \
+            | tee cosign-verify.json
+
+      - name: Upload signature evidence
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        if: always()
+        with:
+          name: cosign-verify-evidence
+          path: cosign-verify.json
+          retention-days: 30
+
+  # ------------------------------------------------------------
+
   app-deploy:
     name: Stage 3 · Deploy to Kubernetes
     runs-on: self-hosted
-    needs: container-security
+    needs: sign-image
     # SECURITY GATE 2 — only runs if Checkov + Trivy pass
     # Deploys hardened manifest: runAsNonRoot, drop ALL caps,
     # resource limits, seccompProfile, no ServiceAccount token
@@ -253,7 +320,12 @@ jobs:
       - name: Deploy Juice Shop to Kind cluster
         # --validate=false: bypasses TLS handshake timeout on Kind API schema endpoint
         # SAFE: Checkov already validated the manifest statically in Stage 1
-        run: kubectl apply -f k8s/juice-shop.yaml --validate=false
+        env:
+          IMAGE_REF: ${{ needs.sign-image.outputs.image_ref }}
+        run: |
+          echo "Deploying signed image: $IMAGE_REF"
+          sed "s|image: bkimminich/juice-shop:latest|image: ${IMAGE_REF}|" k8s/juice-shop.yaml \
+            | kubectl apply -f - --validate=false
 
       - name: Wait for Juice Shop pod to be ready
         run: |
@@ -423,6 +495,7 @@ jobs:
       - snyk-sca
       - security-scan
       - container-security
+      - sign-image
       - app-deploy
       - infrastructure-deploy
       - dast-scan
