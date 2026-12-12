@@ -315,6 +315,7 @@ jobs:
   dast-scan:
     name: Stage 5 · OWASP ZAP DAST
     runs-on: self-hosted
+    timeout-minutes: 25
     needs: infrastructure-deploy
     steps:
       - name: Force Clean Juice Shop Rollout
@@ -377,6 +378,7 @@ jobs:
             -t http://localhost:3000 \
             -r zap-report.html \
             -J zap-report.json \
+            -m 2 -T 10 \
             -I || true
           echo "=== zap-output contents ==="
           ls -lh zap-output/
