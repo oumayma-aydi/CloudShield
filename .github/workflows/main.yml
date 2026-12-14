@@ -279,23 +279,52 @@ jobs:
             --certificate-identity-regexp "^https://github.com/${GITHUB_REPOSITORY}/\.github/workflows/main\.yml@refs/heads/.+$" \
             | tee cosign-verify.json
 
+      - name: SBOM of the signed digest (CycloneDX)
+        env:
+          IMAGE_REF: ${{ steps.push.outputs.image_ref }}
+        run: syft "$IMAGE_REF" -o cyclonedx-json --file sbom-signed.json
+
+      - name: Cosign attest SBOM (keyless)
+        # L3: the SBOM is bound to the digest and signed by the same workflow
+        # identity. Kyverno refuses an image without this attestation.
+        env:
+          IMAGE_REF: ${{ steps.push.outputs.image_ref }}
+        run: cosign attest --yes --type cyclonedx --predicate sbom-signed.json "$IMAGE_REF"
+
+      - name: Cosign verify-attestation (identity of this workflow)
+        env:
+          IMAGE_REF: ${{ steps.push.outputs.image_ref }}
+        run: |
+          cosign verify-attestation "$IMAGE_REF" \
+            --type cyclonedx \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity-regexp "^https://github.com/${GITHUB_REPOSITORY}/\.github/workflows/main\.yml@refs/heads/.+$" \
+            > cosign-verify-attestation.json
+          echo "SBOM attestation verified for $IMAGE_REF"
+
       - name: Upload signature evidence
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
         if: always()
         with:
           name: cosign-verify-evidence
-          path: cosign-verify.json
+          path: |
+            cosign-verify.json
+            cosign-verify-attestation.json
+            sbom-signed.json
           retention-days: 30
 
   # ------------------------------------------------------------
 
   app-deploy:
-    name: Stage 3 · Deploy to Kubernetes
+    name: Stage 3 · Kyverno admission control + Deploy to Kubernetes
     runs-on: self-hosted
-    needs: sign-image
-    # SECURITY GATE 2 — only runs if Checkov + Trivy pass
-    # Deploys hardened manifest: runAsNonRoot, drop ALL caps,
-    # resource limits, seccompProfile, no ServiceAccount token
+    needs: [container-security, sign-image]
+    # SECURITY GATE 2 — only runs if Checkov + Trivy pass and the image is signed
+    # v2: Kyverno is installed BEFORE the app, policies are proven (T1-T4) and
+    # only then the signed digest is deployed. The same policies stop a manual
+    # kubectl apply that bypasses the pipeline.
+    env:
+      KYVERNO_CHART_VERSION: "3.9.2"   # Kyverno v1.19.2 — pinned (supply chain)
     steps:
       - name: Checkout Code
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -317,9 +346,49 @@ jobs:
           sleep 30
           kubectl get nodes || (sleep 15 && kubectl get nodes)
 
+      - name: Install / reconcile Kyverno (self-healing)
+        # Idempotent: reinstalls Kyverno if the Kind cluster was recreated.
+        # Background + cleanup controllers are disabled to fit the VM memory;
+        # admission (enforcement) and reports (audit evidence) are kept.
+        run: |
+          helm repo add kyverno https://kyverno.github.io/kyverno/ --force-update
+          helm upgrade --install kyverno kyverno/kyverno \
+            --namespace kyverno --create-namespace \
+            --version "$KYVERNO_CHART_VERSION" \
+            --set backgroundController.enabled=false \
+            --set cleanupController.enabled=false \
+            --wait --timeout 6m
+          kubectl -n kyverno get pods
+
+      - name: Apply admission policies (Enforce)
+        run: |
+          kubectl apply -f k8s/policies/
+          kubectl wait --for=jsonpath='{.status.conditionStatus.ready}'=true \
+            imagevalidatingpolicies.policies.kyverno.io/verify-image-signature --timeout=120s
+          kubectl wait --for=jsonpath='{.status.conditionStatus.ready}'=true \
+            validatingpolicies.policies.kyverno.io/restrict-pod-security --timeout=120s
+          kubectl get imagevalidatingpolicies.policies.kyverno.io,validatingpolicies.policies.kyverno.io
+
+      - name: Admission control proofs (T1-T4, fail-closed)
+        env:
+          SIGNED_REF: ${{ needs.sign-image.outputs.image_ref }}
+          UNSIGNED_REF: ${{ needs.container-security.outputs.upstream_digest }}
+        run: |
+          kubectl create namespace juice-shop --dry-run=client -o yaml | kubectl apply -f -
+          bash scripts/admission-tests.sh
+
+      - name: Upload admission evidence
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        if: always()
+        with:
+          name: kyverno-admission-evidence
+          path: admission-tests.log
+          retention-days: 30
+
       - name: Deploy Juice Shop to Kind cluster
         # --validate=false: bypasses TLS handshake timeout on Kind API schema endpoint
-        # SAFE: Checkov already validated the manifest statically in Stage 1
+        # SAFE: Checkov validated the manifest statically in Stage 1, and Kyverno
+        # validates it again at admission time.
         env:
           IMAGE_REF: ${{ needs.sign-image.outputs.image_ref }}
         run: |
@@ -329,14 +398,16 @@ jobs:
 
       - name: Wait for Juice Shop pod to be ready
         run: |
-          kubectl wait \
-            --for=condition=ready pod \
-            -l app=juice-shop \
-            --timeout=120s || \
-          (echo "Pod not ready — state:" && kubectl get pods -o wide)
+          kubectl -n juice-shop rollout status deployment/juice-shop-deployment --timeout=180s || \
+          (echo "Pod not ready — state:" && kubectl -n juice-shop get pods -o wide \
+            && kubectl -n juice-shop get events --sort-by=.lastTimestamp | tail -20 && exit 1)
 
       - name: Confirm deployment
-        run: kubectl get all -l app=juice-shop
+        run: |
+          kubectl -n juice-shop get all -l app=juice-shop
+          kubectl -n juice-shop get deploy juice-shop-deployment \
+            -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+          kubectl get policyreports -A 2>/dev/null || true
 
   # ------------------------------------------------------------
 

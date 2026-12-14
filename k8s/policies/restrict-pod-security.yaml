@@ -1,0 +1,86 @@
+# ============================================================
+# CloudShield v2 · L6 — Admission control: workload hardening
+# ============================================================
+# Kyverno ValidatingPolicy (CEL). Turns the v1 hardening (checked statically
+# by Checkov in the pipeline) into a runtime guarantee: a manifest that skips
+# the pipeline and is applied with kubectl is held to the same rules.
+#
+# Refused: root containers, privilege escalation, privileged mode, missing
+# "drop ALL" capabilities, host namespaces, missing CPU/memory limits, and
+# images referenced by tag (e.g. :latest) instead of an immutable digest.
+#
+# Note on the documented v1 exception (readOnlyRootFilesystem: false, Checkov
+# CKV_K8S_22): it is not enforced here on purpose, so no PolicyException is
+# needed. The risk acceptance stays dated in k8s/juice-shop.yaml.
+#
+# Mapping: ISO/IEC 27001:2022 A.8.9 (configuration management), A.8.2
+# (privileged access rights) ; DORA art. 9.
+# ------------------------------------------------------------
+apiVersion: policies.kyverno.io/v1
+kind: ValidatingPolicy
+metadata:
+  name: restrict-pod-security
+  annotations:
+    cloudshield.io/control: "L6 - non-root, least privilege, limits, digest-pinned"
+    cloudshield.io/reviewed: "2026-12-14"
+spec:
+  validationActions: [Deny]
+  failurePolicy: Fail
+  autogen:
+    podControllers:
+      controllers: [deployments, statefulsets, daemonsets, jobs, cronjobs]
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: [kube-system, kube-public, kube-node-lease, kyverno, local-path-storage]
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  variables:
+    # regular + init containers (ephemeral debug containers cannot set limits)
+    - name: containers
+      expression: object.spec.containers + object.spec.?initContainers.orValue([])
+  validations:
+    # --- identity: never root ---------------------------------------------
+    - expression: >-
+        variables.containers.all(c,
+          c.?securityContext.?runAsNonRoot.orValue(
+            object.spec.?securityContext.?runAsNonRoot.orValue(false)) == true)
+      message: "CloudShield: runAsNonRoot must be true (pod or container securityContext)."
+    - expression: >-
+        variables.containers.all(c,
+          c.?securityContext.?runAsUser.orValue(
+            object.spec.?securityContext.?runAsUser.orValue(-1)) != 0)
+      message: "CloudShield: runAsUser 0 (root) is forbidden."
+    # --- least privilege ----------------------------------------------------
+    - expression: >-
+        variables.containers.all(c,
+          c.?securityContext.?allowPrivilegeEscalation.orValue(true) == false)
+      message: "CloudShield: allowPrivilegeEscalation must be false."
+    - expression: >-
+        variables.containers.all(c,
+          c.?securityContext.?privileged.orValue(false) == false)
+      message: "CloudShield: privileged containers are forbidden."
+    - expression: >-
+        variables.containers.all(c,
+          'ALL' in c.?securityContext.?capabilities.?drop.orValue([]))
+      message: "CloudShield: capabilities must drop ALL."
+    - expression: >-
+        !object.spec.?hostNetwork.orValue(false) &&
+        !object.spec.?hostPID.orValue(false) &&
+        !object.spec.?hostIPC.orValue(false)
+      message: "CloudShield: hostNetwork, hostPID and hostIPC are forbidden."
+    # --- availability: resource limits --------------------------------------
+    - expression: >-
+        variables.containers.all(c,
+          has(c.resources) && has(c.resources.limits) &&
+          'cpu' in c.resources.limits && 'memory' in c.resources.limits)
+      message: "CloudShield: CPU and memory limits are required."
+    # --- integrity: immutable image reference -------------------------------
+    - expression: >-
+        variables.containers.all(c, c.image.contains('@sha256:'))
+      message: "CloudShield: images must be pinned by digest (@sha256:...), tags such as :latest are refused."
