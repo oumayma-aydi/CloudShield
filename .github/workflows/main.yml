@@ -357,7 +357,7 @@ jobs:
             --version "$KYVERNO_CHART_VERSION" \
             --set backgroundController.enabled=false \
             --set cleanupController.enabled=false \
-            --wait --timeout 6m
+            --wait --timeout 20m
           kubectl -n kyverno get pods
 
       - name: Apply admission policies (Enforce)
