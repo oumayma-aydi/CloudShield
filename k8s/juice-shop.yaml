@@ -16,6 +16,12 @@ metadata:
   namespace: juice-shop
   labels:
     app: juice-shop
+  annotations:
+    # --- RISK ACCEPTANCES (documented, per-check, dated) -------------------
+    checkov.io/skip1: "CKV_K8S_22=Juice Shop writes SQLite/data at runtime; readOnlyRootFilesystem would crash the app. Accepted risk, DAST-only target. Reviewed 2026-12-13."
+    checkov.io/skip2: "CKV_K8S_14=Image tag :latest is intentional in v1 (always scan the current upstream image). Resolved in v2 by deploying a signed digest. Reviewed 2026-12-13."
+    checkov.io/skip3: "CKV_K8S_43=No digest pin in v1 (see CKV_K8S_14). v2 deploys @sha256 digest verified by Cosign + Kyverno. Reviewed 2026-12-13."
+    checkov.io/skip4: "CKV2_K8S_6=NetworkPolicy not enforced by the default Kind CNI (kindnet). Accepted for the local lab. Reviewed 2026-12-13."
 spec:
   replicas: 1
   selector:
@@ -29,6 +35,9 @@ spec:
       serviceAccountName: juice-shop-sa
       automountServiceAccountToken: false
       securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -36,6 +45,19 @@ spec:
         image: bkimminich/juice-shop:latest
         ports:
         - containerPort: 3000
+        # tcpSocket probes: lenient on purpose, so ZAP load does not trigger restarts
+        readinessProbe:
+          tcpSocket:
+            port: 3000
+          initialDelaySeconds: 20
+          periodSeconds: 10
+          failureThreshold: 6
+        livenessProbe:
+          tcpSocket:
+            port: 3000
+          initialDelaySeconds: 60
+          periodSeconds: 20
+          failureThreshold: 6
         resources:
           requests:
             cpu: "250m"

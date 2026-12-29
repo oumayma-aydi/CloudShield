@@ -1,0 +1,89 @@
+# ============================================================
+# CloudShield v2 · L5 — Admission control: signed images only
+# ============================================================
+# Kyverno ImageValidatingPolicy (CEL API, policies.kyverno.io).
+# The legacy ClusterPolicy/verifyImages API is deprecated since Kyverno 1.17
+# and scheduled for removal, so v2 uses the new API from day one.
+#
+# What it enforces, on every Pod (and on Deployments/StatefulSets/... through
+# autogen) in every non-system namespace:
+#   1. every image is referenced by digest (@sha256:...), never by tag;
+#   2. every image carries a Cosign keyless signature whose Fulcio certificate
+#      was issued to THIS repository's main.yml workflow (GitHub OIDC), on the
+#      main or v2-cosign-kyverno branch, and is logged in Rekor;
+#   3. every image carries a signed CycloneDX SBOM attestation (L3), signed by
+#      the same identity.
+#
+# Because the check runs in the API server admission chain, it applies to the
+# pipeline AND to a manual `kubectl apply/run/edit` (v1 bypass closed).
+# failurePolicy: Fail -> if Kyverno is down, nothing is admitted (fail-closed).
+#
+# Mapping: ISO/IEC 27001:2022 A.8.32 (change management), A.8.28 (secure
+# coding / supply chain), A.5.23 ; DORA art. 9 (ICT security, integrity).
+# ------------------------------------------------------------
+apiVersion: policies.kyverno.io/v1
+kind: ImageValidatingPolicy
+metadata:
+  name: verify-image-signature
+  annotations:
+    cloudshield.io/control: "L5 - only images signed by the CloudShield pipeline"
+    cloudshield.io/reviewed: "2026-12-14"
+spec:
+  validationActions: [Deny]
+  failurePolicy: Fail
+  webhookConfiguration:
+    # Fulcio/Rekor/GHCR lookups go over the Internet from the Kind node.
+    timeoutSeconds: 30
+  autogen:
+    podControllers:
+      controllers: [deployments, statefulsets, daemonsets, jobs, cronjobs]
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: [kube-system, kube-public, kube-node-lease, kyverno, local-path-storage]
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  # Every image is in scope: an image from any other registry has no signature
+  # from our workflow, so it is refused.
+  matchImageReferences:
+    - glob: "*"
+  validationConfigurations:
+    mutateDigest: false   # do not silently rewrite tags: the manifest must already pin a digest
+    verifyDigest: true    # refuse tag-only references
+    required: true        # an image that was not verified is a failure
+  attestors:
+    - name: cloudshield
+      cosign:
+        keyless:
+          identities:
+            - issuer: https://token.actions.githubusercontent.com
+              # Certificate SAN = workflow that signed. Only main.yml of this
+              # repository, only on the two trusted branches.
+              subjectRegExp: '^https://github\.com/oumayma-aydi/CloudShield/\.github/workflows/main\.yml@refs/heads/(main|v2-cosign-kyverno)$'
+        ctlog:
+          url: https://rekor.sigstore.dev
+  attestations:
+    - name: sbom
+      intoto:
+        # predicate type written by `cosign attest --type cyclonedx`
+        type: https://cyclonedx.org/bom
+  variables:
+    - name: allImages
+      expression: >-
+        images.?containers.orValue([]) + images.?initContainers.orValue([]) + images.?ephemeralContainers.orValue([])
+  validations:
+    - expression: >-
+        variables.allImages.all(image, verifyImageSignatures(image, [attestors.cloudshield]) > 0)
+      message: >-
+        CloudShield: image refused. It is not signed by the CloudShield pipeline
+        (Cosign keyless, workflow main.yml of oumayma-aydi/CloudShield).
+    - expression: >-
+        variables.allImages.all(image, verifyAttestationSignatures(image, attestations.sbom, [attestors.cloudshield]) > 0)
+      message: >-
+        CloudShield: image refused. No CycloneDX SBOM attestation signed by the
+        CloudShield pipeline was found.

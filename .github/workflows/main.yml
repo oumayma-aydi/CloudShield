@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - v2-cosign-kyverno   # temporary: remove after merge into main
 
 # SUPPLY CHAIN SECURITY: Restrict all pipeline permissions (CKV2_GHA_1)
 permissions:
@@ -20,7 +21,7 @@ jobs:
     runs-on: self-hosted
     steps:
       - name: Checkout Code
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
 
       - name: Clone Juice Shop source if not present
         run: |
@@ -57,7 +58,7 @@ jobs:
           fi
 
       - name: Upload Semgrep Report
-        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:
           name: semgrep-sast-report
@@ -74,7 +75,7 @@ jobs:
     # Why: US Executive Order 14028 supply chain compliance
     steps:
       - name: Checkout Code
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
 
       - name: Pull Juice Shop image
         run: docker pull bkimminich/juice-shop:latest
@@ -93,11 +94,56 @@ jobs:
           " || true
 
       - name: Upload SBOM Artifact
-        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:
           name: syft-sbom-cyclonedx
           path: sbom.json
+          retention-days: 30
+
+  snyk-sca:
+    name: Snyk SCA (npm dependencies)
+    runs-on: self-hosted
+    # Scans: Juice Shop package-lock.json against the Snyk vulnerability DB
+    # Mode: audit (Juice Shop is intentionally vulnerable) - report is archived
+    # Requires: repository secret SNYK_TOKEN (free Snyk account)
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+
+      - name: Clone Juice Shop source if not present
+        run: |
+          if [ ! -d ~/juice-shop-src ]; then
+            git clone --depth 1 https://github.com/juice-shop/juice-shop ~/juice-shop-src
+          else
+            cd ~/juice-shop-src && git pull || true
+          fi
+
+      - name: Install production dependencies (no scripts)
+        run: cd ~/juice-shop-src && npm ci --omit=dev --ignore-scripts
+
+      - name: Run Snyk test
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: |
+          cd ~/juice-shop-src
+          snyk test --severity-threshold=high \
+            --json-file-output=$GITHUB_WORKSPACE/snyk-report.json || SNYK_RC=$?
+          echo "snyk exit code: ${SNYK_RC:-0}"
+          # exit 1 = vulnerabilities found (expected: audit mode)
+          # exit >= 2 = real failure (auth, network, config) -> fail the job
+          if [ "${SNYK_RC:-0}" -ge 2 ]; then
+            echo "Snyk could not run (check SNYK_TOKEN secret)"
+            exit 1
+          fi
+          python3 -c "import json,os; d=json.load(open(os.environ['GITHUB_WORKSPACE']+'/snyk-report.json')); print('  Snyk HIGH/CRITICAL findings:', len(d.get('vulnerabilities',[])))"
+
+      - name: Upload Snyk Report
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: snyk-sca-report
+          path: snyk-report.json
           retention-days: 30
 
   # ============================================================
@@ -105,29 +151,29 @@ jobs:
   # ============================================================
 
   security-scan:
-    name: Stage 1 · Checkov SAST
+    name: Stage 1 · Checkov IaC Scan (blocking)
     runs-on: self-hosted
     # Scans: main.tf + k8s/juice-shop.yaml + .github/workflows/main.yml
     # Detects: IaC misconfigurations — OWASP A05
     # k8s/ is NOT skipped — hardened manifest uses inline checkov:skip annotations
     steps:
       - name: Checkout Code
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
 
-      - name: Run Checkov IaC and K8s scan
+      - name: Checkov report (JSON artifact, never fails)
         run: |
-          checkov -d . \
-            --output json \
-            --output-file-path . || true
-          if ls results_*.json 1>/dev/null 2>&1; then
-            cp results_*.json checkov-report.json
-          elif [ ! -f checkov-report.json ]; then
-            checkov -d . --output json > checkov-report.json || true
-          fi
-          echo "Checkov scan complete"
+          mkdir -p checkov-out
+          checkov -d . --skip-path checkov-out --output json \
+            --output-file-path checkov-out --soft-fail
+          cp checkov-out/results_json.json checkov-report.json
+
+      - name: Checkov GATE (blocking, fail-closed)
+        # Exit code != 0 as soon as one check FAILS. Accepted risks are
+        # documented inline (checkov:skip in main.tf, checkov.io/skip in the manifest).
+        run: checkov -d . --skip-path checkov-out --quiet --compact
 
       - name: Upload Checkov Report
-        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:
           name: checkov-scan-report
@@ -143,9 +189,16 @@ jobs:
     # SECURITY GATE 1 — only runs if Checkov passes
     # Scans: juice-shop:latest OS packages and app libraries
     # Detects: CVEs in base image layers — different attack surface from source code
+    outputs:
+      upstream_digest: ${{ steps.pull.outputs.digest }}
     steps:
       - name: Pull Juice Shop Image
-        run: docker pull bkimminich/juice-shop:latest
+        id: pull
+        run: |
+          docker pull bkimminich/juice-shop:latest
+          DIGEST=$(docker inspect --format '{{index .RepoDigests 0}}' bkimminich/juice-shop:latest)
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "Scanned upstream digest: $DIGEST"
 
       - name: Run Trivy vulnerability scanner
         run: |
@@ -167,7 +220,7 @@ jobs:
           " || true
 
       - name: Upload Trivy Report
-        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:
           name: trivy-container-report
@@ -176,16 +229,105 @@ jobs:
 
   # ------------------------------------------------------------
 
-  app-deploy:
-    name: Stage 3 · Deploy to Kubernetes
+  sign-image:
+    name: Stage 2b · Push to GHCR + Cosign keyless signature
     runs-on: self-hosted
     needs: container-security
-    # SECURITY GATE 2 — only runs if Checkov + Trivy pass
-    # Deploys hardened manifest: runAsNonRoot, drop ALL caps,
-    # resource limits, seccompProfile, no ServiceAccount token
+    # v2 CONTROL: the image that runs in the cluster is the image that was scanned.
+    # Pushes the scanned digest to GHCR, signs it keylessly (GitHub OIDC -> Fulcio,
+    # logged in Rekor) and verifies the signature against THIS workflow identity.
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    outputs:
+      image_ref: ${{ steps.push.outputs.image_ref }}
+    steps:
+      - name: Login to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+
+      - name: Push scanned image to GHCR
+        id: push
+        env:
+          UPSTREAM: ${{ needs.container-security.outputs.upstream_digest }}
+        run: |
+          set -euo pipefail
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/juice-shop"
+          TAG="${GITHUB_SHA::12}"
+          docker pull "$UPSTREAM"
+          docker tag "$UPSTREAM" "$IMAGE:$TAG"
+          docker push "$IMAGE:$TAG"
+          REF=$(docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE:$TAG" | grep "^$IMAGE@" | head -1)
+          if [ -z "$REF" ]; then echo "No GHCR digest found"; exit 1; fi
+          echo "image_ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "Signed reference will be: $REF"
+
+      - name: Cosign keyless sign
+        env:
+          IMAGE_REF: ${{ steps.push.outputs.image_ref }}
+        run: cosign sign --yes "$IMAGE_REF"
+
+      - name: Cosign verify (identity of this workflow)
+        env:
+          IMAGE_REF: ${{ steps.push.outputs.image_ref }}
+        run: |
+          cosign verify "$IMAGE_REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity-regexp "^https://github.com/${GITHUB_REPOSITORY}/\.github/workflows/main\.yml@refs/heads/.+$" \
+            | tee cosign-verify.json
+
+      - name: SBOM of the signed digest (CycloneDX)
+        env:
+          IMAGE_REF: ${{ steps.push.outputs.image_ref }}
+        run: syft "$IMAGE_REF" -o cyclonedx-json --file sbom-signed.json
+
+      - name: Cosign attest SBOM (keyless)
+        # L3: the SBOM is bound to the digest and signed by the same workflow
+        # identity. Kyverno refuses an image without this attestation.
+        env:
+          IMAGE_REF: ${{ steps.push.outputs.image_ref }}
+        run: cosign attest --yes --type cyclonedx --predicate sbom-signed.json "$IMAGE_REF"
+
+      - name: Cosign verify-attestation (identity of this workflow)
+        env:
+          IMAGE_REF: ${{ steps.push.outputs.image_ref }}
+        run: |
+          cosign verify-attestation "$IMAGE_REF" \
+            --type cyclonedx \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity-regexp "^https://github.com/${GITHUB_REPOSITORY}/\.github/workflows/main\.yml@refs/heads/.+$" \
+            > cosign-verify-attestation.json
+          echo "SBOM attestation verified for $IMAGE_REF"
+
+      - name: Upload signature evidence
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: cosign-verify-evidence
+          path: |
+            cosign-verify.json
+            cosign-verify-attestation.json
+            sbom-signed.json
+          retention-days: 30
+
+  # ------------------------------------------------------------
+
+  app-deploy:
+    name: Stage 3 · Kyverno admission control + Deploy to Kubernetes
+    runs-on: self-hosted
+    needs: [container-security, sign-image]
+    # SECURITY GATE 2 — only runs if Checkov + Trivy pass and the image is signed
+    # v2: Kyverno is installed BEFORE the app, policies are proven (T1-T4) and
+    # only then the signed digest is deployed. The same policies stop a manual
+    # kubectl apply that bypasses the pipeline.
+    env:
+      KYVERNO_CHART_VERSION: "3.9.2"   # Kyverno v1.19.2 — pinned (supply chain)
     steps:
       - name: Checkout Code
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
 
       - name: Ensure Kind cluster is running
         # Self-healing: Kind dies on VM restart — recreate automatically
@@ -204,21 +346,68 @@ jobs:
           sleep 30
           kubectl get nodes || (sleep 15 && kubectl get nodes)
 
+      - name: Install / reconcile Kyverno (self-healing)
+        # Idempotent: reinstalls Kyverno if the Kind cluster was recreated.
+        # Background + cleanup controllers are disabled to fit the VM memory;
+        # admission (enforcement) and reports (audit evidence) are kept.
+        run: |
+          helm repo add kyverno https://kyverno.github.io/kyverno/ --force-update
+          helm upgrade --install kyverno kyverno/kyverno \
+            --namespace kyverno --create-namespace \
+            --version "$KYVERNO_CHART_VERSION" \
+            --set backgroundController.enabled=false \
+            --set cleanupController.enabled=false \
+            --wait --timeout 20m
+          kubectl -n kyverno get pods
+
+      - name: Apply admission policies (Enforce)
+        run: |
+          kubectl apply -f k8s/policies/
+          kubectl wait --for=jsonpath='{.status.conditionStatus.ready}'=true \
+            imagevalidatingpolicies.policies.kyverno.io/verify-image-signature --timeout=120s
+          kubectl wait --for=jsonpath='{.status.conditionStatus.ready}'=true \
+            validatingpolicies.policies.kyverno.io/restrict-pod-security --timeout=120s
+          kubectl get imagevalidatingpolicies.policies.kyverno.io,validatingpolicies.policies.kyverno.io
+
+      - name: Admission control proofs (T1-T4, fail-closed)
+        env:
+          SIGNED_REF: ${{ needs.sign-image.outputs.image_ref }}
+          UNSIGNED_REF: ${{ needs.container-security.outputs.upstream_digest }}
+        run: |
+          kubectl create namespace juice-shop --dry-run=client -o yaml | kubectl apply -f -
+          bash scripts/admission-tests.sh
+
+      - name: Upload admission evidence
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: kyverno-admission-evidence
+          path: admission-tests.log
+          retention-days: 30
+
       - name: Deploy Juice Shop to Kind cluster
         # --validate=false: bypasses TLS handshake timeout on Kind API schema endpoint
-        # SAFE: Checkov already validated the manifest statically in Stage 1
-        run: kubectl apply -f k8s/juice-shop.yaml --validate=false
+        # SAFE: Checkov validated the manifest statically in Stage 1, and Kyverno
+        # validates it again at admission time.
+        env:
+          IMAGE_REF: ${{ needs.sign-image.outputs.image_ref }}
+        run: |
+          echo "Deploying signed image: $IMAGE_REF"
+          sed "s|image: bkimminich/juice-shop:latest|image: ${IMAGE_REF}|" k8s/juice-shop.yaml \
+            | kubectl apply -f - --validate=false
 
       - name: Wait for Juice Shop pod to be ready
         run: |
-          kubectl wait \
-            --for=condition=ready pod \
-            -l app=juice-shop \
-            --timeout=120s || \
-          (echo "Pod not ready — state:" && kubectl get pods -o wide)
+          kubectl -n juice-shop rollout status deployment/juice-shop-deployment --timeout=180s || \
+          (echo "Pod not ready — state:" && kubectl -n juice-shop get pods -o wide \
+            && kubectl -n juice-shop get events --sort-by=.lastTimestamp | tail -20 && exit 1)
 
       - name: Confirm deployment
-        run: kubectl get all -l app=juice-shop
+        run: |
+          kubectl -n juice-shop get all -l app=juice-shop
+          kubectl -n juice-shop get deploy juice-shop-deployment \
+            -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+          kubectl get policyreports -A 2>/dev/null || true
 
   # ------------------------------------------------------------
 
@@ -231,7 +420,7 @@ jobs:
     # FinOps: LocalStack = zero cost, no real AWS account needed
     steps:
       - name: Checkout Code
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
 
       - name: Ensure LocalStack is running
         run: |
@@ -269,59 +458,63 @@ jobs:
   dast-scan:
     name: Stage 5 · OWASP ZAP DAST
     runs-on: self-hosted
+    timeout-minutes: 25
     needs: infrastructure-deploy
     steps:
-      - name: Force Fresh Pod (Memory Mitigation)
+      - name: Force Clean Juice Shop Rollout
         run: |
-          echo "=== Killing stale/crashed Juice Shop pod ==="
-          kubectl delete pod -n juice-shop -l app=juice-shop --force --grace-period=0 || true
+          echo "=== Restarting Juice Shop deployment ==="
           pkill -f "port-forward.*3000" || true
-          echo "Waiting 15s for new pod to be scheduled..."
-          sleep 15
-          kubectl get pods -n juice-shop
-
-      - name: Wait for Juice Shop to be Truly Ready
-        run: |
-          echo "=== Waiting for pod to reach Running + Ready ==="
+          kubectl rollout restart deployment/juice-shop-deployment -n juice-shop
+          echo "=== Waiting for rollout (up to 3 min) ==="
           kubectl rollout status deployment/juice-shop-deployment \
-            -n juice-shop --timeout=180s || true
-          echo "=== Polling HTTP health until app responds ==="
-          kubectl port-forward svc/juice-shop-service 3001:3000 \
-            -n juice-shop --address 127.0.0.1 &
-          PF_HEALTH_PID=$!
-          sleep 8
-          for i in $(seq 1 24); do
-            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
-              --max-time 4 http://127.0.0.1:3001 2>/dev/null || echo "000")
-            if [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "302" ]; then
-              echo "✅ Juice Shop is responding (HTTP $HTTP_CODE) after attempt $i"
-              kill $PF_HEALTH_PID 2>/dev/null || true
-              break
-            fi
-            echo "⏳ Attempt $i/24 — HTTP $HTTP_CODE — waiting 10s..."
-            sleep 10
-          done
-          kill $PF_HEALTH_PID 2>/dev/null || true
-          sleep 3
-          kubectl get pods -n juice-shop
+            -n juice-shop --timeout=180s
+
+      - name: Verify Pod is Running and Ready
+        run: |
+          STATUS=$(kubectl get pods -n juice-shop -l app=juice-shop \
+            -o jsonpath='{.items[0].status.phase}')
+          READY=$(kubectl get pods -n juice-shop -l app=juice-shop \
+            -o jsonpath='{.items[0].status.containerStatuses[0].ready}')
+          echo "Phase: $STATUS | Ready: $READY"
+          if [ "$STATUS" != "Running" ] || [ "$READY" != "true" ]; then
+            echo "❌ Pod unhealthy. Logs:"
+            kubectl logs -n juice-shop -l app=juice-shop --tail=30
+            kubectl describe pod -n juice-shop -l app=juice-shop
+            exit 1
+          fi
+          echo "✅ Pod is Running and Ready"
 
       - name: Start Port-Forward for ZAP
         run: |
           pkill -f "port-forward.*3000" || true
-          sleep 3
-          kubectl port-forward svc/juice-shop-service 3000:3000 \
-            -n juice-shop --address 0.0.0.0 &
+          sleep 2
+          nohup kubectl port-forward svc/juice-shop-service 3000:3000 \
+            -n juice-shop --address 0.0.0.0 > pf.log 2>&1 &
           echo "Port-forward PID: $!"
-          sleep 15
-          curl -s --max-time 5 -o /dev/null -w "Port-forward health: HTTP %{http_code}\n" \
-            http://localhost:3000 || echo "❌ Still not responding — check pod status"
+
+          for i in {1..15}; do
+            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+              http://localhost:3000 || echo "000")
+            echo "Attempt $i/15 — HTTP $HTTP_CODE"
+            if [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "304" ]; then
+              echo "✅ Port-forward confirmed live"
+              exit 0
+            fi
+            sleep 4
+          done
+
+          echo "❌ Port-forward failed. Logs:"
+          cat pf.log
           kubectl get pods -n juice-shop
+          exit 1
 
       - name: Run ZAP Baseline Scan
         run: |
           mkdir -p zap-output && chmod 777 zap-output
           echo "=== Starting ZAP scan (--network host → localhost:3000) ==="
-          docker run --user root --rm \
+          docker rm -f zap-scan 2>/dev/null || true
+          docker run --name zap-scan --user root --rm \
             --network host \
             -v $(pwd)/zap-output:/zap/wrk/:rw \
             ghcr.io/zaproxy/zaproxy:stable \
@@ -329,6 +522,7 @@ jobs:
             -t http://localhost:3000 \
             -r zap-report.html \
             -J zap-report.json \
+            -m 2 -T 10 \
             -I || true
           echo "=== zap-output contents ==="
           ls -lh zap-output/
@@ -345,12 +539,18 @@ jobs:
           fi
 
       - name: Upload ZAP Report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:
           name: zap-dast-report
           path: zap-output/
           retention-days: 30 
+
+      - name: Cleanup ZAP and port-forward
+        if: always()
+        run: |
+          docker rm -f zap-scan 2>/dev/null || true
+          pkill -f "port-forward.*3000" || true
 
   # ============================================================
   # FINAL JOB — consolidate every report into one bundle
@@ -363,18 +563,20 @@ jobs:
     needs:
       - semgrep
       - syft-sbom
+      - snyk-sca
       - security-scan
       - container-security
+      - sign-image
       - app-deploy
       - infrastructure-deploy
       - dast-scan
     if: always()
     steps:
       - name: Checkout Code
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
 
       - name: Download all scan artifacts
-        uses: actions/download-artifact@c850b930e6ba138125429b7e5c93fc707a7f8427
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
           path: all-reports/
 
@@ -385,7 +587,7 @@ jobs:
           echo "Total files: $(find all-reports/ -type f | wc -l)"
 
       - name: Upload consolidated compliance bundle
-        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: cloudshield-full-compliance-bundle
           path: all-reports/
